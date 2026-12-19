@@ -480,3 +480,47 @@ fn test_generic_country_urls_and_custom_config_servers() {
     assert_eq!(ls_url.down_url, "https://speed.example.org/garbage.php");
     assert_eq!(ls_url.id, "speed.example.org");
 }
+
+#[test]
+fn test_parse_cf_server_timing_and_ping_adjustment() {
+    use crate::engine::{adjust_cf_ping_ms, parse_cf_l4_rtt_ms, parse_cf_worker_dur_ms};
+
+    let l4 = r#"cfL4;desc="?proto=TCP&rtt=14357&min_rtt=12226&rtt_var=6050&lost=0&retrans=2""#;
+    let worker = "cfSpeedEdge;dur=4, cfSpeedWorker;dur=1206";
+
+    assert_eq!(parse_cf_l4_rtt_ms(l4), Some(14.357));
+    assert_eq!(parse_cf_l4_rtt_ms(worker), None);
+    assert_eq!(parse_cf_worker_dur_ms(worker), Some(1206.0));
+    assert_eq!(parse_cf_worker_dur_ms(l4), None);
+
+    // Prefer cfL4 RTT when present
+    let adjusted_l4 = adjust_cf_ping_ms(1250.0, &[worker, l4]);
+    assert!((adjusted_l4 - 14.357).abs() < 0.001);
+
+    // Fall back to wall_ms - cfSpeedWorker dur when cfL4 is missing
+    let adjusted_worker = adjust_cf_ping_ms(1230.0, &[worker]);
+    assert!((adjusted_worker - 24.0).abs() < 0.001);
+
+    // Clamp at 0.5 ms floor when server duration exceeds wall time
+    assert_eq!(adjust_cf_ping_ms(10.0, &[worker]), 0.5);
+    // Preserve raw wall time when headers are absent
+    assert!((adjust_cf_ping_ms(19.5, &[]) - 19.5).abs() < 0.001);
+}
+
+#[test]
+fn test_stall_guard_grace_and_window() {
+    use crate::engine::StallGuard;
+    use std::time::Duration;
+
+    let mut guard = StallGuard::new(Duration::from_secs(2), Duration::from_secs(4), 0.5);
+    // Inside grace period: never stalled
+    assert!(!guard.is_stalled(Duration::from_secs(1), 0));
+    // Window just opened (0s elapsed since grace): not stalled yet
+    assert!(!guard.is_stalled(Duration::from_secs(2), 100_000));
+    // Mid window (2s < 4s): not stalled yet
+    assert!(!guard.is_stalled(Duration::from_secs(4), 100_000));
+    // Full window with 0 bytes delta: stalled
+    assert!(guard.is_stalled(Duration::from_secs(6), 100_000));
+    // Next full window with 2 MB in 4s (4 Mbps >= 0.5 Mbps): healthy
+    assert!(!guard.is_stalled(Duration::from_secs(10), 2_100_000));
+}

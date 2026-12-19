@@ -9,6 +9,112 @@ use std::time::{Duration, Instant};
 use crate::constants::{parse_colo_info, USER_AGENT_BROWSER, VPN_PREFIXES};
 use crate::servers::{ProviderKind, ServerSpec};
 
+pub const PHASE_DEADLINE: Duration = Duration::from_secs(20);
+pub const STALL_GRACE: Duration = Duration::from_secs(2);
+pub const STALL_WINDOW: Duration = Duration::from_secs(4);
+pub const STALL_MIN_MBPS: f64 = 0.5;
+pub const UPLOAD_CHUNK_BYTES: u64 = 4_000_000;
+
+/// Extracts TCP RTT in milliseconds from a Cloudflare `Server-Timing` `cfL4` header.
+/// Example: `cfL4;desc="?proto=TCP&rtt=14357&min_rtt=12226&lost=0&retrans=0"` -> `Some(14.357)`.
+pub fn parse_cf_l4_rtt_ms(header: &str) -> Option<f64> {
+    let idx = header.find("cfL4")?;
+    let segment = header[idx..].split(',').next()?;
+    for token in segment.split(['&', '"', ';', ' ', '?']) {
+        if let Some(val) = token.strip_prefix("rtt=") {
+            if let Ok(us) = val.parse::<f64>() {
+                if us.is_finite() && us > 0.0 {
+                    return Some(us / 1000.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `cfSpeedWorker;dur=<ms>` in milliseconds from a Cloudflare `Server-Timing` header.
+pub fn parse_cf_worker_dur_ms(header: &str) -> Option<f64> {
+    let idx = header.find("cfSpeedWorker")?;
+    let segment = header[idx..].split(',').next()?;
+    for part in segment.split([';', ' ']) {
+        if let Some(val) = part.strip_prefix("dur=") {
+            if let Ok(ms) = val.parse::<f64>() {
+                if ms.is_finite() && ms >= 0.0 {
+                    return Some(ms);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Adjusts a Cloudflare HTTP ping sample using `Server-Timing` headers.
+/// Prefers `cfL4` RTT when present; otherwise subtracts `cfSpeedWorker` processing time.
+pub fn adjust_cf_ping_ms(wall_ms: f64, server_timing_headers: &[&str]) -> f64 {
+    let mut l4_rtt: Option<f64> = None;
+    let mut worker_dur: Option<f64> = None;
+    for hdr in server_timing_headers {
+        if l4_rtt.is_none() {
+            l4_rtt = parse_cf_l4_rtt_ms(hdr);
+        }
+        if worker_dur.is_none() {
+            worker_dur = parse_cf_worker_dur_ms(hdr);
+        }
+    }
+    if let Some(rtt) = l4_rtt {
+        return rtt.max(0.5);
+    }
+    if let Some(dur) = worker_dur {
+        return (wall_ms - dur).max(0.5);
+    }
+    wall_ms.max(0.5)
+}
+
+/// Tracks a sliding window to detect sustained near-zero throughput stalls.
+#[derive(Debug, Clone)]
+pub struct StallGuard {
+    grace: Duration,
+    window: Duration,
+    min_mbps: f64,
+    win_start_elapsed: Duration,
+    win_start_bytes: u64,
+}
+
+impl StallGuard {
+    pub fn new(grace: Duration, window: Duration, min_mbps: f64) -> Self {
+        Self {
+            grace,
+            window,
+            min_mbps,
+            win_start_elapsed: Duration::ZERO,
+            win_start_bytes: 0,
+        }
+    }
+
+    pub fn default_transfer() -> Self {
+        Self::new(STALL_GRACE, STALL_WINDOW, STALL_MIN_MBPS)
+    }
+
+    /// Returns `true` when throughput stays below `min_mbps` for an entire `window`
+    /// after the initial `grace` period has elapsed.
+    pub fn is_stalled(&mut self, elapsed: Duration, total_bytes: u64) -> bool {
+        if elapsed < self.grace {
+            self.win_start_elapsed = elapsed;
+            self.win_start_bytes = total_bytes;
+            return false;
+        }
+        let dt = elapsed.saturating_sub(self.win_start_elapsed);
+        if dt < self.window {
+            return false;
+        }
+        let delta_bytes = total_bytes.saturating_sub(self.win_start_bytes);
+        let mbps = (delta_bytes as f64 * 8.0) / (dt.as_secs_f64().max(0.001) * 1_000_000.0);
+        self.win_start_elapsed = elapsed;
+        self.win_start_bytes = total_bytes;
+        mbps < self.min_mbps
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestPhase {
     Idle,
@@ -365,7 +471,7 @@ impl SpeedTestRunner {
             }
         }
 
-        let do_ping_req = || -> Result<(), TestError> {
+        let do_ping_req = || -> Result<f64, TestError> {
             let req = match server.provider {
                 ProviderKind::Cloudflare => Self::apply_browser_headers(agent.get(&server.ping_url)),
                 ProviderKind::LibreSpeed => {
@@ -375,26 +481,37 @@ impl SpeedTestRunner {
                     agent.head(&server.ping_url).set("User-Agent", USER_AGENT_BROWSER)
                 }
             };
+            let t0 = Instant::now();
             let resp = req.call().map_err(|e| match e {
                 ureq::Error::Status(403, _) => TestError::Permission("HTTP 403".to_string()),
                 ureq::Error::Status(code, _) => TestError::Other(format!("HTTP {code}")),
                 other => TestError::Other(other.to_string()),
             })?;
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let st_headers: Vec<String> = resp
+                .all("server-timing")
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
             let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
-            Ok(())
+            if server.is_cloudflare() {
+                let refs: Vec<&str> = st_headers.iter().map(|s| s.as_str()).collect();
+                Ok(adjust_cf_ping_ms(wall_ms, &refs))
+            } else {
+                Ok(wall_ms)
+            }
         };
 
         // Warmup
-        do_ping_req()?;
+        let _ = do_ping_req()?;
 
         let mut pings = Vec::with_capacity(4);
         for i in 0..4 {
             if self.is_cancelled() {
                 return Err(TestError::Cancelled);
             }
-            let t0 = Instant::now();
-            do_ping_req()?;
-            pings.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let sample_ms = do_ping_req()?;
+            pings.push(sample_ms);
             let mut st = self.state.lock().unwrap();
             st.progress = 0.14 + (i as f64 + 1.0) * 0.04;
         }
@@ -464,29 +581,31 @@ impl SpeedTestRunner {
             );
         }
 
-        let t0_up = Instant::now();
-        let upload_reader = UploadStreamReader::new(target_up, self.clone(), t0_up, 0.65, 0.33);
-        let mut up_req = match server.provider {
-            ProviderKind::Cloudflare => Self::apply_browser_headers(agent.post(&server.up_url)),
-            _ => agent
+        let (up_mbps, actual_up_mb) = if server.is_cloudflare() {
+            self.run_chunked_cloudflare_upload(&agent, &server.up_url, target_up)?
+        } else {
+            let t0_up = Instant::now();
+            let upload_reader =
+                UploadStreamReader::new(target_up, self.clone(), t0_up, 0.65, 0.33, 0, target_up);
+            let up_req = agent
                 .post(&server.up_url)
-                .set("User-Agent", USER_AGENT_BROWSER),
-        };
-        up_req = up_req
-            .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &target_up.to_string());
+                .set("User-Agent", USER_AGENT_BROWSER)
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &target_up.to_string());
 
-        let up_resp = up_req.send(upload_reader).map_err(|e| {
-            if self.is_cancelled() {
-                TestError::Cancelled
-            } else {
-                TestError::Other(format!("Upload failed: {e}"))
-            }
-        })?;
-        let _ = std::io::copy(&mut up_resp.into_reader(), &mut std::io::sink());
-        let up_elapsed = t0_up.elapsed().as_secs_f64().max(0.001);
-        let up_mbps = (target_up as f64 * 8.0) / (up_elapsed * 1_000_000.0);
-        let actual_up_mb = target_up as f64 / 1_000_000.0;
+            let up_resp = up_req.send(upload_reader).map_err(|e| {
+                if self.is_cancelled() {
+                    TestError::Cancelled
+                } else {
+                    TestError::Other(format!("Upload failed: {e}"))
+                }
+            })?;
+            let _ = std::io::copy(&mut up_resp.into_reader(), &mut std::io::sink());
+            let up_elapsed = t0_up.elapsed().as_secs_f64().max(0.001);
+            let up_mbps = (target_up as f64 * 8.0) / (up_elapsed * 1_000_000.0);
+            let actual_up_mb = target_up as f64 / 1_000_000.0;
+            (up_mbps, actual_up_mb)
+        };
 
         Ok(TestResult {
             ping_ms,
@@ -495,6 +614,103 @@ impl SpeedTestRunner {
             actual_down_mb,
             actual_up_mb,
         })
+    }
+
+    fn run_chunked_cloudflare_upload(
+        &self,
+        agent: &ureq::Agent,
+        up_url: &str,
+        target_up: u64,
+    ) -> Result<(f64, f64), TestError> {
+        let t0 = Instant::now();
+        let mut sent_total: u64 = 0;
+        let mut stall = StallGuard::default_transfer();
+        let mut last_err: Option<String> = None;
+
+        while sent_total < target_up {
+            if self.is_cancelled() {
+                return Err(TestError::Cancelled);
+            }
+            let elapsed = t0.elapsed();
+            if elapsed >= PHASE_DEADLINE {
+                if sent_total > 0 {
+                    break;
+                }
+                return Err(TestError::Other(
+                    "Upload timed out at phase deadline".to_string(),
+                ));
+            }
+            if sent_total > 0 && stall.is_stalled(elapsed, sent_total) {
+                break;
+            }
+
+            let chunk_size = (target_up - sent_total).min(UPLOAD_CHUNK_BYTES);
+            let mut chunk_ok = false;
+
+            for attempt in 0..2 {
+                if self.is_cancelled() {
+                    return Err(TestError::Cancelled);
+                }
+                if t0.elapsed() >= PHASE_DEADLINE && sent_total > 0 {
+                    break;
+                }
+                let chunk_reader = UploadStreamReader::new(
+                    chunk_size,
+                    self.clone(),
+                    t0,
+                    0.65,
+                    0.33,
+                    sent_total,
+                    target_up,
+                );
+                let req = Self::apply_browser_headers(agent.post(up_url))
+                    .set("Content-Type", "application/octet-stream")
+                    .set("Content-Length", &chunk_size.to_string());
+                match req.send(chunk_reader) {
+                    Ok(resp) => {
+                        let _ = std::io::copy(&mut resp.into_reader(), &mut std::io::sink());
+                        sent_total += chunk_size;
+                        let now_elapsed = t0.elapsed().as_secs_f64().max(0.001);
+                        let mbps = (sent_total as f64 * 8.0) / (now_elapsed * 1_000_000.0);
+                        let frac = (sent_total as f64 / target_up.max(1) as f64).min(1.0);
+                        let mut st = self.state.lock().unwrap();
+                        st.up_val = format!("{mbps:.2}");
+                        st.progress = 0.65 + frac * 0.33;
+                        chunk_ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        if self.is_cancelled() {
+                            return Err(TestError::Cancelled);
+                        }
+                        let retryable = match &e {
+                            ureq::Error::Status(code, _) => *code >= 500 || *code == 429,
+                            ureq::Error::Transport(_) => true,
+                        };
+                        last_err = Some(e.to_string());
+                        if attempt == 0 && retryable {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if !chunk_ok {
+                if sent_total > 0 {
+                    break;
+                }
+                return Err(TestError::Other(format!(
+                    "Upload failed: {}",
+                    last_err.unwrap_or_else(|| "unknown error".to_string())
+                )));
+            }
+        }
+
+        let up_elapsed = t0.elapsed().as_secs_f64().max(0.001);
+        let up_mbps = (sent_total as f64 * 8.0) / (up_elapsed * 1_000_000.0);
+        let actual_up_mb = sent_total as f64 / 1_000_000.0;
+        Ok((up_mbps, actual_up_mb))
     }
 
     fn stream_download(
@@ -507,12 +723,25 @@ impl SpeedTestRunner {
         let mut received: u64 = 0;
         let mut sample_t = t0;
         let mut sample_bytes: u64 = 0;
+        let mut stall = StallGuard::default_transfer();
 
         loop {
             if self.is_cancelled() {
                 return Err(TestError::Cancelled);
             }
             if received >= target_down {
+                break;
+            }
+            let elapsed_now = t0.elapsed();
+            if elapsed_now >= PHASE_DEADLINE {
+                if received > 0 {
+                    break;
+                }
+                return Err(TestError::Other(
+                    "Download timed out at phase deadline".to_string(),
+                ));
+            }
+            if received > 0 && stall.is_stalled(elapsed_now, received) {
                 break;
             }
             let to_read = ((target_down - received) as usize).min(buf.len());
@@ -549,25 +778,32 @@ struct UploadStreamReader {
     sample_bytes: u64,
     progress_base: f64,
     progress_span: f64,
+    base_sent: u64,
+    overall_target: u64,
 }
 
 impl UploadStreamReader {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         total: u64,
         runner: SpeedTestRunner,
         t0: Instant,
         progress_base: f64,
         progress_span: f64,
+        base_sent: u64,
+        overall_target: u64,
     ) -> Self {
         Self {
             total,
             sent: 0,
             runner,
             t0,
-            sample_t: t0,
-            sample_bytes: 0,
+            sample_t: Instant::now(),
+            sample_bytes: base_sent,
             progress_base,
             progress_span,
+            base_sent,
+            overall_target: overall_target.max(1),
         }
     }
 }
@@ -580,6 +816,12 @@ impl Read for UploadStreamReader {
                 "cancelled",
             ));
         }
+        if self.t0.elapsed() >= PHASE_DEADLINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "upload phase deadline reached",
+            ));
+        }
         let rem = self.total.saturating_sub(self.sent);
         if rem == 0 {
             return Ok(0);
@@ -588,13 +830,14 @@ impl Read for UploadStreamReader {
         buf[..n].fill(b'0');
         self.sent += n as u64;
 
+        let reported = self.base_sent + self.sent;
         let now = Instant::now();
         (self.sample_t, self.sample_bytes) =
             self.runner
-                .sample_live_rate(true, self.sample_t, self.sample_bytes, self.sent, now);
+                .sample_live_rate(true, self.sample_t, self.sample_bytes, reported, now);
         let elapsed = now.duration_since(self.t0).as_secs_f64().max(0.001);
-        let live_up = (self.sent as f64 * 8.0) / (elapsed * 1_000_000.0);
-        let frac = (self.sent as f64 / self.total as f64).min(1.0);
+        let live_up = (reported as f64 * 8.0) / (elapsed * 1_000_000.0);
+        let frac = (reported as f64 / self.overall_target as f64).min(1.0);
         let mut st = self.runner.state.lock().unwrap();
         st.up_val = format!("{live_up:.2}");
         st.progress = self.progress_base + frac * self.progress_span;
